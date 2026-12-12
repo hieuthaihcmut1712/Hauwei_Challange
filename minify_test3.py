@@ -1,0 +1,227 @@
+from collections import Counter
+
+src = open(r'C:\Users\hieua\.gemini\antigravity-cli\brain\984173a1-2b24-4c4e-b6da-7fe1b8c27ce3\scratch\clean_ref.cpp', encoding='utf-8').read()
+
+OP3 = {'>>=', '<<=', '->*', '...'}
+OP2 = {'<=', '>=', '==', '!=', '&&', '||', '++', '--', '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=', '<<', '>>', '::', '->', '.*'}
+
+def lex(text):
+    res = []
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c in ' \t\r\n': i += 1; continue
+        if c == '#':
+            j = i
+            while j < n and text[j] != '\n':
+                if text[j] == '\\' and j + 1 < n and text[j+1] == '\n': j += 2
+                else: j += 1
+            res.append(('PP', text[i:j])); i = j; continue
+        if c == '/' and i + 1 < n and text[i+1] == '/':
+            j = text.find('\n', i); i = n if j == -1 else j + 1; continue
+        if c == '/' and i + 1 < n and text[i+1] == '*':
+            j = text.find('*/', i + 2); i = (j + 2) if j != -1 else n; continue
+        if c == '"':
+            j = i + 1
+            while j < n:
+                if text[j] == '\\': j += 2
+                elif text[j] == '"': j += 1; break
+                else: j += 1
+            res.append(('STR', text[i:j])); i = j; continue
+        if c == "'":
+            j = i + 1
+            while j < n:
+                if text[j] == '\\': j += 2
+                elif text[j] == "'": j += 1; break
+                else: j += 1
+            res.append(('CHR', text[i:j])); i = j; continue
+        if c.isalpha() or c == '_':
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] == '_'): j += 1
+            res.append(('ID', text[i:j])); i = j; continue
+        if c.isdigit() or (c == '.' and i + 1 < n and text[i+1].isdigit()):
+            j = i
+            while j < n and (text[j].isalnum() or text[j] in '._'):
+                if text[j] in 'eE' and j + 1 < n and text[j+1] in '+-': j += 2
+                else: j += 1
+            res.append(('NUM', text[i:j])); i = j; continue
+        if text[i:i+3] in OP3: res.append(('OP', text[i:i+3])); i += 3
+        elif text[i:i+2] in OP2: res.append(('OP', text[i:i+2])); i += 2
+        else: res.append(('OP', c)); i += 1
+    return res
+
+RESERVED = {
+    'alignas','alignof','and','and_eq','asm','auto','bitand','bitor','bool','break','case','catch',
+    'char','char8_t','char16_t','char32_t','class','compl','concept','const','consteval','constexpr',
+    'constinit','const_cast','continue','co_await','co_return','co_yield','decltype','default',
+    'delete','do','double','dynamic_cast','else','enum','explicit','export','extern','false','float',
+    'for','friend','goto','if','inline','int','long','mutable','namespace','new','noexcept','not',
+    'not_eq','nullptr','operator','or','or_eq','private','protected','public','register',
+    'reinterpret_cast','requires','return','short','signed','sizeof','static','static_assert',
+    'static_cast','struct','switch','template','this','thread_local','throw','true','try','typedef',
+    'typeid','typename','union','unsigned','using','virtual','void','volatile','wchar_t','while',
+    'xor','xor_eq','main',
+    'int8_t','int16_t','int32_t','int64_t','uint8_t','uint16_t','uint32_t','uint64_t','size_t',
+    'std','vector','pair','array','chrono','steady_clock','time_point','duration','now','count',
+    'min','max','abs','llabs','fabs','log','exp','sqrt','pow','sort','nth_element','fill','iota',
+    'rotate','reverse','move','swap','memcpy','memset','fread','printf','stdin','EOF',
+    'first','second','size','empty','push_back','emplace_back','reserve','clear','begin','end',
+    'data','back','pop_back','assign','resize',
+    '__builtin_ctz','__builtin_ctzll','__builtin_popcount',
+    'FILETIME','GetCurrentProcess','GetProcessTimes','dwHighDateTime','dwLowDateTime',
+    'timespec','clock_gettime','CLOCK_PROCESS_CPUTIME_ID','tv_sec','tv_nsec',
+}
+
+MACROS_LIST = [
+    ('int', 'J'), ('if', 'I'), ('for', 'H'), ('return', 'V'), ('true', 'Y'), ('false', 'X'), ('vector', 'Z'),
+    ('continue', 'CN'), ('break', 'BK'), ('else', 'ES'), ('while', 'WH'), ('const', 'CS'),
+    ('static', 'ST'), ('inline', 'IL'), ('constexpr', 'X_'), ('bool', 'B_'), ('void', 'D_'),
+    ('auto', 'A_'), ('struct', 'T_'), ('push_back', 'PB'), ('memcpy', 'MC'), ('memset', 'MS'),
+    ('min', 'm_'), ('max', 'M_'), ('sizeof', 'SZ'), ('size', 'Zs'), ('first', 'Zf'),
+    ('begin', 'Zb'), ('reserve', 'Zr'), ('int8_t', 'I8'), ('uint64_t', 'U_'),
+    ('size_t', 'Zt'), ('chrono', 'CH'), ('steady_clock', 'SC'),
+    ('__builtin_ctz', 'Z_'), ('__builtin_popcount', 'PC'), ('nth_element', 'NE'),
+]
+
+toks = lex(src)
+macro_vals = {mc for _, mc in MACROS_LIST}
+
+# Identify top-level units (functions, structs) and which tokens are at global/struct-member level vs function-body level
+depth = 0
+in_struct = False
+struct_depth = -1
+paren_depth = 0
+unit_id = 0
+tok_unit = [-1] * len(toks)
+is_global_pos = [False] * len(toks)
+
+for idx, (k, v) in enumerate(toks):
+    if k == 'OP':
+        if v == '{':
+            if depth == 0:
+                # Check if previous tokens declare struct
+                is_st = any(toks[j] == ('ID', 'struct') for j in range(max(0, idx-5), idx))
+                if is_st:
+                    in_struct = True
+                    struct_depth = 1
+                else:
+                    unit_id += 1
+            elif in_struct and depth == struct_depth:
+                # Method body inside struct
+                unit_id += 1
+            depth += 1
+        elif v == '}':
+            depth -= 1
+            if in_struct and depth == 0:
+                in_struct = False
+                struct_depth = -1
+        elif v == '(':
+            paren_depth += 1
+        elif v == ')':
+            paren_depth = max(0, paren_depth - 1)
+    # Mark depth 0, struct-level (depth==1 inside struct), member access (. / -> / ::), or function signatures before {
+    if depth == 0 or (in_struct and depth == 1):
+        is_global_pos[idx] = True
+    if idx > 0 and toks[idx-1][0] == 'OP' and toks[idx-1][1] in ('.', '->', '::'):
+        is_global_pos[idx] = True
+    # Function parameters at depth==0 are right before '{' (mark unit_id+1? Even safer: keep param names of global signatures or match them to unit_id!)
+    if not is_global_pos[idx]:
+        tok_unit[idx] = unit_id
+
+# Wait: function parameters are at depth == 0 inside (...) right before '{'!
+# Let's include parameter IDs inside each function's unit, EXCEPT the function name itself!
+# Simpler & 100% safe: mark depth == 0 IDs as global EXCEPT if they are inside `(`...`)`? No, keeping depth == 0 IDs in global is ONLY ~40 param names (e.g. `tl`, `st`, `gam_ref`), OR check how many globals there actually are!
+global_ids = set()
+for idx, (k, v) in enumerate(toks):
+    if k == 'ID' and is_global_pos[idx] and v not in RESERVED:
+        global_ids.add(v)
+
+# Notice: any ID in a function body that is ALSO in global_ids (like `st`, `tl`, `pi`, `N`, `M`) is treated as global;
+# Any ID that NEVER appears at global/struct/member position is purely local to the function(s) where it appears!
+print("Global/struct/param IDs:", len(global_ids))
+all_ids = {v for k, v in toks if k == 'ID' and v not in RESERVED}
+local_only_ids = all_ids - global_ids
+print("Purely local IDs:", len(local_only_ids))
+
+id_counts = Counter(v for k, v in toks if k == 'ID')
+chars1 = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'
+chars2 = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_'
+forbidden = RESERVED | macro_vals
+
+pool1 = [c for c in chars1 if c not in forbidden]
+pool2 = [a + b for a in chars1 for b in chars2 if (a + b) not in forbidden]
+
+# Reserve top K_G 1-char names for most frequent globals, keep rest of pool1 for locals!
+glob_sorted = sorted(global_ids, key=lambda x: -id_counts[x])
+K_G = 18  # top 18 globals get 1-char names; remaining 27 1-char names + pool2 available for EVERY function's locals!
+g_pool = pool1[:K_G] + pool2
+l_pool = pool1[K_G:] + [x for x in pool2 if x not in g_pool[:len(glob_sorted)]]
+
+g_map = {name: g_pool[i] for i, name in enumerate(glob_sorted)}
+# Ensure local pool doesn't overlap ANY assigned global name
+g_assigned = set(g_map.values())
+l_pool1 = [c for c in pool1[K_G:] if c not in g_assigned]
+l_pool2 = [x for x in pool2 if x not in g_assigned]
+l_pool_full = l_pool1 + l_pool2
+print("1-char global names:", K_G, "1-char local pool per function:", len(l_pool1))
+
+# Per unit local map
+unit_local_counts = {}
+for idx, (k, v) in enumerate(toks):
+    if k == 'ID' and v in local_only_ids:
+        u = tok_unit[idx]
+        unit_local_counts.setdefault(u, Counter())[v] += 1
+
+unit_l_map = {}
+for u, cnts in unit_local_counts.items():
+    unit_l_map[u] = {name: l_pool_full[i] for i, (name, _) in enumerate(cnts.most_common())}
+
+def need_space(t1, t2):
+    k1, v1 = t1; k2, v2 = t2
+    if k1 == 'PP' or k2 == 'PP': return False
+    if k1 in ('ID', 'NUM') and k2 in ('ID', 'NUM'): return True
+    if v1 == '/' and (v2.startswith('/') or v2.startswith('*')): return True
+    if v1 in ('+', '-', '<', '>', '&', '|', ':') and v2[0] == v1[0]: return True
+    if v1 in ('+', '-', '*', '/', '%', '<', '>', '=', '!', '&', '|', '^') and v2[0] == '=': return True
+    if v1 == '-' and v2[0] == '>': return True
+    if k1 == 'NUM' and v2 == '.': return True
+    if v1 == '.' and k2 == 'NUM': return True
+    return False
+
+macros = dict(MACROS_LIST)
+insert_after = -1
+for idx in range(len(toks) - 3):
+    if toks[idx] == ('ID', 'using') and toks[idx+1] == ('ID', 'db') and toks[idx+2] == ('OP', '='):
+        insert_after = idx + 4
+        break
+
+out = []
+cur_len = 0
+prev = None
+for idx, (k, v) in enumerate(toks):
+    nv = v
+    if k == 'ID':
+        if v in macros and idx > insert_after:
+            nv = macros[v]
+        elif v in g_map:
+            nv = g_map[v]
+        elif v in local_only_ids:
+            nv = unit_l_map[tok_unit[idx]][v]
+    tok = (k, nv)
+    if k == 'PP':
+        if out and not out[-1].endswith('\n'): out.append('\n')
+        out.append(nv + '\n'); cur_len = 0; prev = None; continue
+    if prev is not None and need_space(prev, tok):
+        out.append(' '); cur_len += 1
+    out.append(nv); cur_len += len(nv)
+    if idx == insert_after:
+        out.append('\n')
+        for kw, mc in macros.items(): out.append(f'#define {mc} {kw}\n')
+        cur_len = 0; prev = None; continue
+    if k == 'OP' and nv in (';', '}') and cur_len >= 1200:
+        out.append('\n'); cur_len = 0; prev = None
+    else:
+        prev = tok
+
+res = ''.join(out)
+print("Result bytes:", len(res), "Lines:", res.count('\n') + 1)
